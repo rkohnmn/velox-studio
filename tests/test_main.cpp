@@ -7,10 +7,12 @@
 #include "velox/schema_engine.hpp"
 #include "velox/sha256.hpp"
 #include "velox/studio_ui.hpp"
+#include "velox/ux_research_engine.hpp"
 #include "velox/viz_engine.hpp"
 
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -20,6 +22,20 @@ using namespace velox;
 namespace {
 
 int g_tests_passed = 0;
+
+#ifndef VELOX_SOURCE_DIR
+#define VELOX_SOURCE_DIR "."
+#endif
+
+std::string examplePath(const std::string& relative) {
+    const std::string direct = relative;
+    {
+        std::ifstream in(direct);
+        if (in) return direct;
+    }
+    const std::string from_source = std::string(VELOX_SOURCE_DIR) + "/" + relative;
+    return from_source;
+}
 
 #define ASSERT_TRUE(cond, msg)                                                        \
     do {                                                                              \
@@ -286,9 +302,9 @@ void testNativeGuiRasterizer() {
     ASSERT_TRUE(!state.command_palette_open, "Esc closes command palette modal");
 
     // Verify in-app file loading for SQL and CSV
-    ASSERT_TRUE(loadFilePath("examples/ecommerce_schema.sql", wb, state), "loadFilePath loads SQL schema");
+    ASSERT_TRUE(loadFilePath(examplePath("examples/ecommerce_schema.sql"), wb, state), "loadFilePath loads SQL schema");
     ASSERT_TRUE(!wb.schema.tables.empty(), "SQL schema tables parsed");
-    ASSERT_TRUE(loadFilePath("examples/telemetry_sample.csv", wb, state), "loadFilePath loads CSV dataset");
+    ASSERT_TRUE(loadFilePath(examplePath("examples/telemetry_sample.csv"), wb, state), "loadFilePath loads CSV dataset");
     ASSERT_TRUE(wb.dataset.row_count > 0, "CSV dataset rows parsed");
 
     // Verify mouse click on Tab 2
@@ -354,6 +370,102 @@ void testSecurityFailurePathsAndEdgeCases() {
     ++g_tests_passed;
 }
 
+void testAuditCorrectnessFixes() {
+    // Quoted "NULL" is a literal category, not a SQL null.
+    auto quoted_null = CsvEngine::analyze("name,score\n\"NULL\",10\nplain,20\n", "quoted_null.csv");
+    ASSERT_TRUE(quoted_null.columns[0].null_count == 0, "Quoted NULL must not be treated as SQL null");
+    ASSERT_TRUE(quoted_null.columns[0].count == 2, "Quoted NULL remains a non-null category");
+
+    auto escaped = CsvEngine::analyze("name,score\n\"he said \"\"hi\"\"\",7\n", "escaped.csv");
+    ASSERT_TRUE(escaped.row_count == 1, "Escaped quotes stay inside one CSV record");
+    ASSERT_TRUE(escaped.columns[0].category_counts.count("he said \"hi\"") == 1,
+                "Escaped CSV quotes decode to a single quote character");
+
+    auto short_row = CsvEngine::analyze("a,b,c\n1,2,3\n4,5\n", "short.csv");
+    ASSERT_TRUE(short_row.columns[2].count == 1 && short_row.columns[2].null_count == 1,
+                "Missing trailing CSV fields count as nulls");
+
+    std::string large = "id,value\n";
+    for (int i = 1; i <= 20000; ++i) {
+        large += std::to_string(i) + "," + std::to_string(i) + "\n";
+    }
+    ASSERT_TRUE(large.size() > 65536, "Quantile fixture must exceed the old sampling threshold");
+    auto quant = CsvEngine::analyze(large, "quantiles.csv");
+    ASSERT_NEAR(quant.columns[1].median, 10000.5, 1e-9, "Median on large files must use every numeric value");
+    ASSERT_NEAR(quant.columns[1].p99, 19800.01, 1e-6, "P99 on large files must use every numeric value");
+    ASSERT_TRUE(quant.columns[1].distinct_estimate == 20000, "Numeric distinct estimate uses the full column");
+
+    auto one_line = SchemaEngine::analyzeDdl("CREATE TABLE users (id BIGINT PRIMARY KEY, email VARCHAR(255) NOT NULL);\n");
+    ASSERT_TRUE(one_line.tables.size() == 1, "One-line CREATE TABLE must be parsed");
+    ASSERT_TRUE(one_line.tables[0].columns.size() == 2, "One-line CREATE TABLE must keep every column");
+    ASSERT_TRUE(one_line.tables[0].columns[0].is_primary_key, "Inline PRIMARY KEY is recognized");
+
+    auto table_pk = SchemaEngine::analyzeDdl(
+        "CREATE TABLE users (\n"
+        "    id BIGINT NOT NULL,\n"
+        "    email VARCHAR(255),\n"
+        "    PRIMARY KEY (id)\n"
+        ");\n");
+    ASSERT_TRUE(table_pk.tables.size() == 1 && table_pk.tables[0].columns[0].is_primary_key,
+                "Table-level PRIMARY KEY marks the referenced column");
+    bool missing_pk = false;
+    for (const auto& f : table_pk.findings) {
+        if (f.category == "1NF" && f.message.find("no PRIMARY KEY") != std::string::npos) missing_pk = true;
+    }
+    ASSERT_TRUE(!missing_pk, "Table-level PRIMARY KEY must not be reported as missing");
+
+    auto same_line_cols = SchemaEngine::analyzeDdl(
+        "CREATE TABLE users (\n"
+        "id BIGINT PRIMARY KEY, email VARCHAR(255) NOT NULL\n"
+        ");\n");
+    ASSERT_TRUE(same_line_cols.tables.size() == 1 && same_line_cols.tables[0].columns.size() == 2,
+                "Multiple column definitions on one line are parsed");
+
+    auto indexed = SchemaEngine::analyzeDdl(
+        "CREATE INDEX idx_orders_customer_id ON orders(customer_id);\n"
+        "CREATE TABLE orders (\n"
+        "    id BIGINT PRIMARY KEY,\n"
+        "    customer_id BIGINT NOT NULL REFERENCES customers(id)\n"
+        ");\n");
+    bool index_gap = false;
+    for (const auto& f : indexed.findings) {
+        if (f.category == "INDEX_GAP") index_gap = true;
+    }
+    ASSERT_TRUE(!index_gap, "CREATE INDEX declared before CREATE TABLE still covers the foreign key");
+
+    MigrationPlan injected = SchemaEngine::generateZeroDowntimeMigration(
+        "orders", "total_price", "total_cents", "BIGINT",
+        "ROUND(total_price * 100); DROP TABLE users;--");
+    ASSERT_TRUE(injected.phase2_backfill_sql.find("DROP TABLE") == std::string::npos,
+                "Backfill expressions must not inject additional SQL statements");
+    MigrationPlan safe_mig = SchemaEngine::generateZeroDowntimeMigration(
+        "orders", "total_price", "total_cents", "BIGINT", "ROUND(total_price * 100)");
+    ASSERT_TRUE(safe_mig.phase2_backfill_sql.find("ROUND(total_price * 100)") != std::string::npos,
+                "Safe backfill expressions remain intact");
+
+    std::string traces =
+        "timestamp_ms,request_id,endpoint,operation,duration_ms,memory_kb,query_fingerprint\n"
+        "100,req_1,GET /feed,DB_SELECT,12.0,1000,\"SELECT id, name FROM posts WHERE author_id = ?\"\n"
+        "110,req_1,GET /feed,DB_SELECT,13.0,1200,\"SELECT id, name FROM posts WHERE author_id = ?\"\n"
+        "120,req_1,GET /feed,DB_SELECT,11.0,1400,\"SELECT id, name FROM posts WHERE author_id = ?\"\n"
+        "130,req_1,GET /feed,DB_SELECT,14.0,1600,\"SELECT id, name FROM posts WHERE author_id = ?\"\n"
+        "140,req_1,GET /feed,DB_SELECT,15.0,1800,\"SELECT id, name FROM posts WHERE author_id = ?\"\n";
+    auto prof = ProfilerEngine::analyzeTraces(traces, 50.0);
+    ASSERT_TRUE(prof.n_plus_one_alerts.size() == 1, "Quoted query fingerprints with commas still detect N+1");
+    ASSERT_TRUE(prof.n_plus_one_alerts[0].query_fingerprint == "SELECT id, name FROM posts WHERE author_id = ?",
+                "Quoted profiler fingerprints keep embedded commas");
+
+    std::string ux_alt =
+        "participant_id,role,task_stage,observation,quote,frequency,severity,user_impact,confidence,implementation_cost,keyboard_only,reduced_motion\n"
+        "P01,Systems Engineer,Open / Import,Opened CSV,Instant.,5,5,5,5,2,true,false\n"
+        "P06,Staff SRE,Launch,Launched native binary,No Electron.,5,4,4,5,1,true,true\n";
+    auto ux = UxResearchEngine::analyzeRecordsCsv(ux_alt);
+    ASSERT_TRUE(ux.total_participants == 2, "Alternate UX CSV schema still counts participants");
+    ASSERT_TRUE(ux.keyboard_only_count == 2 && ux.reduced_motion_count == 1,
+                "UX parser maps keyboard_only/reduced_motion headers instead of fixed indexes");
+    ++g_tests_passed;
+}
+
 int main() {
     std::cout << "Running Velox Studio C++20 Deterministic & Native GUI Test Suite...\n";
     testArenaAndSha256();
@@ -366,6 +478,7 @@ int main() {
     testModernCppSystemsAndPool();
     testUxResearchAndDesktopPatterns();
     testSecurityFailurePathsAndEdgeCases();
+    testAuditCorrectnessFixes();
     testNativeGuiRasterizer();
     std::cout << "[PASS] All " << g_tests_passed << " test suites passed with 0 errors.\n";
     return 0;

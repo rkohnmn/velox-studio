@@ -21,13 +21,33 @@ constexpr double kPow10[19] = {
 };
 
 inline std::string_view trimView(std::string_view sv) noexcept {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '"')) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r')) {
         sv.remove_prefix(1);
     }
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '"')) {
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) {
         sv.remove_suffix(1);
     }
     return sv;
+}
+
+// RFC 4180 field decode: trim surrounding whitespace, strip wrapping quotes,
+// and collapse escaped quotes ("" -> "). Quoted "NULL" stays the literal NULL.
+std::string decodeCsvField(std::string_view sv) {
+    sv = trimView(sv);
+    if (sv.size() >= 2 && sv.front() == '"' && sv.back() == '"') {
+        std::string out;
+        out.reserve(sv.size() - 2);
+        for (std::size_t i = 1; i + 1 < sv.size(); ++i) {
+            if (sv[i] == '"' && i + 2 < sv.size() && sv[i + 1] == '"') {
+                out.push_back('"');
+                ++i;
+            } else {
+                out.push_back(sv[i]);
+            }
+        }
+        return out;
+    }
+    return std::string(sv);
 }
 
 inline bool fastParseDouble(std::string_view sv, double& out) noexcept {
@@ -157,7 +177,11 @@ void splitLineCells(std::string_view line, char delimiter, std::vector<std::stri
     while (ptr < end) {
         char c = *ptr;
         if (c == '"') {
-            in_quotes = !in_quotes;
+            if (in_quotes && ptr + 1 < end && ptr[1] == '"') {
+                ++ptr;
+            } else {
+                in_quotes = !in_quotes;
+            }
         } else if (c == delimiter && !in_quotes) {
             out.emplace_back(cell_start, static_cast<std::size_t>(ptr - cell_start));
             cell_start = ptr + 1;
@@ -242,7 +266,7 @@ DatasetSummary CsvEngine::analyze(std::string_view content,
     std::vector<ColAccumulator> acc(summary.column_count);
 
     for (std::size_t i = 0; i < summary.column_count; ++i) {
-        summary.columns[i].name = std::string(trimView(cells[i]));
+        summary.columns[i].name = decodeCsvField(cells[i]);
         if (summary.columns[i].name.empty()) {
             summary.columns[i].name = "col_" + std::to_string(i);
         }
@@ -256,13 +280,21 @@ DatasetSummary CsvEngine::analyze(std::string_view content,
         splitLineCells(line, summary.delimiter, cells);
         ++summary.row_count;
 
-        std::size_t ncols = std::min(cells.size(), summary.column_count);
-        for (std::size_t c = 0; c < ncols; ++c) {
-            std::string_view raw = trimView(cells[c]);
+        for (std::size_t c = 0; c < summary.column_count; ++c) {
             auto& col = summary.columns[c];
             auto& ca = acc[c];
+            if (c >= cells.size()) {
+                ++col.null_count;
+                continue;
+            }
 
-            if (raw.empty() || raw == "NULL" || raw == "null" || raw == "NA" || raw == "NaN") {
+            const std::string decoded = decodeCsvField(cells[c]);
+            std::string_view raw = decoded;
+            const bool quoted_literal = trimView(cells[c]).size() >= 2 &&
+                                        trimView(cells[c]).front() == '"' &&
+                                        trimView(cells[c]).back() == '"';
+
+            if (raw.empty() || (!quoted_literal && (raw == "NULL" || raw == "null" || raw == "NA" || raw == "NaN"))) {
                 ++col.null_count;
                 continue;
             }
@@ -280,16 +312,13 @@ DatasetSummary CsvEngine::analyze(std::string_view content,
                 ca.m2 += delta * delta2;
                 if (v < ca.min_val) ca.min_val = v;
                 if (v > ca.max_val) ca.max_val = v;
-
-                if (col.numeric_values.size() < 16384 && ((ca.numeric_hits & 15) == 1 || summary.byte_size < 65536)) {
-                    col.numeric_values.push_back(v);
-                }
+                col.numeric_values.push_back(v);
             } else {
                 if (looksLikeIsoDate(raw)) {
                     ++ca.date_hits;
                 }
                 if (col.category_counts.size() < 64 && summary.row_count <= 2048) {
-                    col.category_counts[std::string(raw)]++;
+                    col.category_counts[decoded]++;
                 }
             }
         }
@@ -325,7 +354,10 @@ DatasetSummary CsvEngine::analyze(std::string_view content,
             col.p90 = computeQuantileSorted(sorted, 0.90);
             col.p95 = computeQuantileSorted(sorted, 0.95);
             col.p99 = computeQuantileSorted(sorted, 0.99);
-            col.distinct_estimate = sorted.size();
+            col.distinct_estimate = 0;
+            for (std::size_t i = 0; i < sorted.size(); ++i) {
+                if (i == 0 || sorted[i] != sorted[i - 1]) ++col.distinct_estimate;
+            }
         } else if (date_ratio >= 0.80) {
             col.type = ColumnType::Temporal;
             col.distinct_estimate = col.category_counts.size();
@@ -354,7 +386,7 @@ std::vector<GroupByResultRow> CsvEngine::groupByAggregate(
     std::size_t val_col_idx,
     char delimiter) {
     struct FlatSlot {
-        std::string_view key{};
+        std::string key{};
         std::size_t count = 0;
         double sum = 0.0;
         double min = std::numeric_limits<double>::infinity();
@@ -402,16 +434,21 @@ std::vector<GroupByResultRow> CsvEngine::groupByAggregate(
                 ++col_idx;
                 cell_start = cur + 1;
             } else if (*cur == '"') {
-                in_quotes = !in_quotes;
+                if (in_quotes && cur + 1 < row_end && cur[1] == '"') {
+                    ++cur;
+                } else {
+                    in_quotes = !in_quotes;
+                }
             }
             ++cur;
         }
 
         if (!found_key || !found_val) continue;
 
-        std::string_view key = trimView(key_sv);
+        const std::string key = decodeCsvField(key_sv);
+        const std::string decoded_val = decodeCsvField(val_sv);
         double val = 0.0;
-        if (!fastParseDouble(val_sv, val)) continue;
+        if (!fastParseDouble(decoded_val, val)) continue;
 
         uint64_t h = 14695981039346656037ULL;
         for (char c : key) {
@@ -442,9 +479,9 @@ std::vector<GroupByResultRow> CsvEngine::groupByAggregate(
             }
         }
         if (!stored) {
-            auto& row = overflow[std::string(key)];
+            auto& row = overflow[key];
             if (row.count == 0) {
-                row.key = std::string(key);
+                row.key = key;
                 row.min = val;
                 row.max = val;
             } else {
@@ -462,7 +499,7 @@ std::vector<GroupByResultRow> CsvEngine::groupByAggregate(
     for (const auto& s : table) {
         if (!s.occupied) continue;
         GroupByResultRow row;
-        row.key = std::string(s.key);
+        row.key = s.key;
         row.count = s.count;
         row.sum = s.sum;
         row.mean = (s.count > 0) ? (s.sum / static_cast<double>(s.count)) : 0.0;
