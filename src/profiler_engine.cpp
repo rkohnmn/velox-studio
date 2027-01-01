@@ -12,10 +12,47 @@ namespace velox {
 
 namespace {
 
-std::string trimCell(std::string_view sv) {
+std::string decodeCsvField(std::string_view sv) {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\r' || sv.front() == '\t')) sv.remove_prefix(1);
     while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\r' || sv.back() == '\t')) sv.remove_suffix(1);
+    if (sv.size() >= 2 && sv.front() == '"' && sv.back() == '"') {
+        std::string out;
+        out.reserve(sv.size() - 2);
+        for (std::size_t i = 1; i + 1 < sv.size(); ++i) {
+            if (sv[i] == '"' && i + 2 < sv.size() && sv[i + 1] == '"') {
+                out.push_back('"');
+                ++i;
+            } else {
+                out.push_back(sv[i]);
+            }
+        }
+        return out;
+    }
     return std::string(sv);
+}
+
+std::vector<std::string> splitCsvLine(std::string_view line) {
+    std::vector<std::string> cols;
+    const char* ptr = line.data();
+    const char* end = ptr + line.size();
+    const char* cell_start = ptr;
+    bool in_quotes = false;
+    while (ptr < end) {
+        const char c = *ptr;
+        if (c == '"') {
+            if (in_quotes && ptr + 1 < end && ptr[1] == '"') {
+                ++ptr;
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if (c == ',' && !in_quotes) {
+            cols.push_back(decodeCsvField(std::string_view(cell_start, static_cast<std::size_t>(ptr - cell_start))));
+            cell_start = ptr + 1;
+        }
+        ++ptr;
+    }
+    cols.push_back(decodeCsvField(std::string_view(cell_start, static_cast<std::size_t>(end - cell_start))));
+    return cols;
 }
 
 double sortedQuantile(const std::vector<double>& v, double q) noexcept {
@@ -65,12 +102,7 @@ ProfileReport ProfilerEngine::analyzeTraces(std::string_view trace_csv, double s
             if (line.find("timestamp") != std::string::npos) continue;
         }
 
-        std::vector<std::string> cols;
-        std::istringstream lss(line);
-        std::string cell;
-        while (std::getline(lss, cell, ',')) {
-            cols.push_back(trimCell(cell));
-        }
+        std::vector<std::string> cols = splitCsvLine(line);
         if (cols.size() < 6) continue;
 
         double ts_ms = std::strtod(cols[0].c_str(), nullptr);

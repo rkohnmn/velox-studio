@@ -3,20 +3,78 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <initializer_list>
 #include <sstream>
+#include <string_view>
 
 namespace velox {
 
 namespace {
 
 std::string trimField(std::string_view sv) {
-    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '"')) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r')) {
         sv.remove_prefix(1);
     }
-    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '"')) {
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) {
+        sv.remove_suffix(1);
+    }
+    if (sv.size() >= 2 && sv.front() == '"' && sv.back() == '"') {
+        sv.remove_prefix(1);
         sv.remove_suffix(1);
     }
     return std::string(sv);
+}
+
+std::string toLowerCopy(std::string_view sv) {
+    std::string out(sv);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+std::vector<std::string> splitCsvLine(std::string_view line) {
+    std::vector<std::string> cols;
+    const char* ptr = line.data();
+    const char* end = ptr + line.size();
+    const char* cell_start = ptr;
+    bool in_quotes = false;
+    while (ptr < end) {
+        const char c = *ptr;
+        if (c == '"') {
+            if (in_quotes && ptr + 1 < end && ptr[1] == '"') {
+                ++ptr;
+            } else {
+                in_quotes = !in_quotes;
+            }
+        } else if (c == ',' && !in_quotes) {
+            cols.push_back(trimField(std::string_view(cell_start, static_cast<std::size_t>(ptr - cell_start))));
+            cell_start = ptr + 1;
+        }
+        ++ptr;
+    }
+    cols.push_back(trimField(std::string_view(cell_start, static_cast<std::size_t>(end - cell_start))));
+    return cols;
+}
+
+int findColumn(const std::vector<std::string>& header, std::initializer_list<const char*> names) {
+    for (std::size_t i = 0; i < header.size(); ++i) {
+        const std::string key = toLowerCopy(header[i]);
+        for (const char* name : names) {
+            if (key == name) return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+std::string columnOrEmpty(const std::vector<std::string>& cols, int idx) {
+    if (idx < 0 || static_cast<std::size_t>(idx) >= cols.size()) return {};
+    return cols[static_cast<std::size_t>(idx)];
+}
+
+bool truthyFlag(std::string_view sv) {
+    const std::string v = toLowerCopy(sv);
+    return v == "true" || v == "1" || v == "yes";
 }
 
 } // namespace
@@ -58,6 +116,11 @@ UxResearchSynthesisReport UxResearchEngine::analyzeRecordsCsv(std::string_view c
     std::istringstream iss{std::string(csv_content)};
     std::string line;
     bool header = true;
+    int freq_idx = 1;
+    int prof_idx = 4;
+    int role_idx = -1;
+    int kb_idx = 7;
+    int rm_idx = 8;
 
     std::size_t power_users = 0;
     std::size_t operators = 0;
@@ -68,22 +131,41 @@ UxResearchSynthesisReport UxResearchEngine::analyzeRecordsCsv(std::string_view c
         if (line.empty()) continue;
         if (header) {
             header = false;
-            if (line.find("participant_id") != std::string::npos) continue;
+            if (line.find("participant_id") != std::string::npos) {
+                const auto header_cols = splitCsvLine(line);
+                const int mapped_freq = findColumn(header_cols, {"usage_frequency", "frequency"});
+                const int mapped_prof = findColumn(header_cols, {"technical_proficiency", "proficiency"});
+                const int mapped_role = findColumn(header_cols, {"role"});
+                const int mapped_kb = findColumn(header_cols, {"requires_keyboard_only", "keyboard_only"});
+                const int mapped_rm = findColumn(header_cols, {"prefers_reduced_motion", "reduced_motion"});
+                if (mapped_freq >= 0) freq_idx = mapped_freq;
+                if (mapped_prof >= 0) prof_idx = mapped_prof;
+                else prof_idx = -1;
+                role_idx = mapped_role;
+                if (mapped_kb >= 0) kb_idx = mapped_kb;
+                if (mapped_rm >= 0) rm_idx = mapped_rm;
+                continue;
+            }
         }
 
-        std::vector<std::string> cols;
-        std::istringstream lss(line);
-        std::string cell;
-        while (std::getline(lss, cell, ',')) {
-            cols.push_back(trimField(cell));
-        }
-        if (cols.size() < 9) continue;
+        std::vector<std::string> cols = splitCsvLine(line);
+        if (cols.size() < 2) continue;
 
         ++rep.total_participants;
-        std::string freq = cols[1];
-        int prof = std::atoi(cols[4].c_str());
-        bool kb = (cols[7] == "true" || cols[7] == "1");
-        bool rm = (cols[8] == "true" || cols[8] == "1");
+        std::string freq = toLowerCopy(columnOrEmpty(cols, freq_idx));
+        int prof = 5;
+        const std::string prof_text = columnOrEmpty(cols, prof_idx);
+        if (!prof_text.empty()) {
+            prof = std::atoi(prof_text.c_str());
+        } else {
+            const std::string role = toLowerCopy(columnOrEmpty(cols, role_idx));
+            if (role.find("engineer") != std::string::npos || role.find("sre") != std::string::npos ||
+                role.find("architect") != std::string::npos || role.find("scientist") != std::string::npos) {
+                prof = 8;
+            }
+        }
+        bool kb = truthyFlag(columnOrEmpty(cols, kb_idx));
+        bool rm = truthyFlag(columnOrEmpty(cols, rm_idx));
 
         if (kb) ++rep.keyboard_only_count;
         if (rm) ++rep.reduced_motion_count;

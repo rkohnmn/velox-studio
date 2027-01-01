@@ -100,15 +100,12 @@ std::string defaultSampleTraces() {
 }
 
 std::string defaultSampleUxCsv() {
-    return "participant_id,role,task_stage,observation,quote,frequency,severity,user_impact,confidence,implementation_cost,keyboard_only,reduced_motion\n"
-           "P01,Systems Engineer,Open / Import,Opened 250K row CSV via mmap without UI freeze,Zero-copy loading is instant.,5,5,5,5,2,true,false\n"
-           "P02,Data Scientist,Inspect,Compared regional revenue bars with true zero baseline,End-of-bar labels save time.,4,4,5,5,1,false,false\n"
-           "P03,Database Architect,Modify,Detected missing FK index on orders.customer_id,Expand-Contract SQL prevented table lock.,4,5,5,4,2,true,false\n"
-           "P04,Backend Tech Lead,Validate,Identified 6x N+1 query waterfall in GET /api/v1/orders,Spotted the N+1 bottleneck in 3 seconds.,5,4,5,5,2,false,true\n"
-           "P05,Quantitative Analyst,Inspect,Adjusted Silverman KDE bandwidth slider in inspector,Catmull-Rom curve stayed crisp at 60Hz.,4,3,4,4,1,false,false\n"
-           "P06,Staff SRE,Launch,Launched single native binary over X11 in under 2ms,No Electron overhead.,5,4,4,5,1,true,true\n"
-           "P07,ML Research Scientist,Save / Export,Verified DOI and ISBN-13 checksums in Provenance Gate,Caught a hallucinated arXiv citation before release.,3,5,5,4,1,false,false\n"
-           "P08,Product Designer,Modify,Tested Undo/Redo stack and Reset Inspector button,Being able to undo slider tweaks is essential.,3,3,4,4,1,false,true\n";
+    return "participant_id,usage_frequency,primary_task,platform,technical_proficiency,pain_point,evidence_tag,requires_keyboard_only,prefers_reduced_motion\n"
+           "participant_01,daily,inspect_large_csv,Linux X11,9,Excel truncates at 1M rows,[PERFORMANCE],true,false\n"
+           "participant_02,daily,audit_sql_schema,Linux X11,8,Unindexed foreign keys caused a production lock,[PAIN],false,false\n"
+           "participant_03,daily,export_statistical_charts,Windows Desktop,7,Default charts truncate baselines,[ERROR],false,true\n"
+           "participant_04,weekly,profile_api_traces,Linux X11,9,N+1 ORM queries hidden until P99 breached SLA,[PERFORMANCE],true,false\n"
+           "participant_05,occasional,review_team_metrics,Windows Desktop,5,Unclear how to reset inspector filters,[BEHAVIOR],false,true\n";
 }
 
 } // namespace
